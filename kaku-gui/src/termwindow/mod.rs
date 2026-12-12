@@ -91,6 +91,7 @@ pub mod resize;
 mod selection;
 pub mod spawn;
 pub mod tab_rename;
+mod title_format;
 pub mod webgpu;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -421,6 +422,32 @@ struct RenderMetricsCacheKey {
     font_size_bits: u64,
     line_height_bits: u64,
     cell_width_bits: u64,
+    #[serde(default)]
+    font_fingerprint: u64,
+}
+
+fn font_config_fingerprint(config: &config::Config) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut hasher);
+    format!("{:?}", config.font).hash(&mut hasher);
+    format!("{:?}", config.font_dirs).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn render_metrics_key(
+    config: &config::Config,
+    dpi: usize,
+    font_scale: f64,
+) -> RenderMetricsCacheKey {
+    RenderMetricsCacheKey {
+        dpi,
+        persisted_font_scale_bits: font_scale.to_bits(),
+        font_size_bits: config.font_size.to_bits(),
+        line_height_bits: config.line_height.to_bits(),
+        cell_width_bits: config.cell_width.to_bits(),
+        font_fingerprint: font_config_fingerprint(config),
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -554,13 +581,7 @@ fn render_metrics_from_cache_or_compute(
     dpi: usize,
     persisted_font_scale: Option<f64>,
 ) -> anyhow::Result<(RenderMetrics, bool)> {
-    let key = RenderMetricsCacheKey {
-        dpi,
-        persisted_font_scale_bits: persisted_font_scale.unwrap_or(1.0).to_bits(),
-        font_size_bits: config.font_size.to_bits(),
-        line_height_bits: config.line_height.to_bits(),
-        cell_width_bits: config.cell_width.to_bits(),
-    };
+    let key = render_metrics_key(config, dpi, persisted_font_scale.unwrap_or(1.0));
 
     if let Some(entry) = *recover_lock(&RENDER_METRICS_CACHE) {
         if entry.key == key {
@@ -693,6 +714,7 @@ pub struct PaneState {
     bell_start: Option<Instant>,
     pub has_unread_bell: bool,
     pub mouse_terminal_coords: Option<(ClickPosition, StableRowIndex)>,
+    last_output_visible_seqno: Option<SequenceNo>,
 }
 
 /// Data used when synchronously formatting pane and window titles
@@ -902,6 +924,7 @@ pub struct TermWindow {
     pub mux_window_id: MuxWindowId,
     pub mux_window_id_for_subscriptions: Arc<Mutex<MuxWindowId>>,
     pub render_metrics: RenderMetrics,
+    render_metrics_key: RenderMetricsCacheKey,
     render_state: Option<RenderState>,
     input_map: InputMap,
     /// If is_some, the LEADER modifier is active until the specified instant.
@@ -970,6 +993,7 @@ pub struct TermWindow {
     pending_output_invalidate: bool,
     status_update_queued: bool,
     title_update_queued: bool,
+    title_format_key: Option<title_format::TitleFormatKey>,
     cursor_blink_state: RefCell<ColorEase>,
     blink_state: RefCell<ColorEase>,
     rapid_blink_state: RefCell<ColorEase>,
@@ -1519,6 +1543,11 @@ impl TermWindow {
             mux_window_id_for_subscriptions: Arc::new(Mutex::new(mux_window_id)),
             fonts: Rc::clone(&fontconfig),
             render_metrics,
+            render_metrics_key: render_metrics_key(
+                &config,
+                dpi,
+                persisted_font_scale.unwrap_or(1.0),
+            ),
             dimensions,
             window_state: WindowState::default(),
             resizes_pending: 0,
@@ -1587,6 +1616,7 @@ impl TermWindow {
             pending_output_invalidate: false,
             status_update_queued: false,
             title_update_queued: false,
+            title_format_key: None,
             cursor_blink_state: RefCell::new(ColorEase::new(
                 config.cursor_blink_rate,
                 config.cursor_blink_ease_in,
@@ -2241,7 +2271,9 @@ impl TermWindow {
                     }
                 }
                 MuxNotification::PaneOutput(pane_id) => {
-                    self.mux_pane_output_event(pane_id);
+                    if self.pane_output_changes_display(pane_id) {
+                        self.mux_pane_output_event(pane_id);
+                    }
                 }
                 MuxNotification::WindowInvalidated(_) => {
                     window.invalidate();
@@ -2446,6 +2478,21 @@ impl TermWindow {
         }
 
         tab.contains_pane(pane_id)
+    }
+
+    fn pane_output_changes_display(&mut self, pane_id: PaneId) -> bool {
+        let Some(pane) = Mux::get().get_pane(pane_id) else {
+            return true;
+        };
+        let Some(seqno) = pane.get_visible_seqno() else {
+            return true;
+        };
+        let mut state = self.pane_state(pane_id);
+        if state.last_output_visible_seqno == Some(seqno) {
+            return false;
+        }
+        state.last_output_visible_seqno = Some(seqno);
+        true
     }
 
     fn mux_pane_output_event(&mut self, pane_id: PaneId) {
@@ -3260,60 +3307,106 @@ impl TermWindow {
             Some(window) => window,
             _ => return,
         };
-        let tabs = self.get_tab_information();
-        let panes = self.get_pane_information();
-        let active_tab = tabs.iter().find(|t| t.is_active).cloned();
-        let active_pane = panes.iter().find(|p| p.is_active).cloned();
-
-        let border = self.get_os_border();
-        let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
-        let tab_bar_y = if self.config.tab_bar_at_bottom {
-            ((self.dimensions.pixel_height as f32) - (tab_bar_height + border.bottom.get() as f32))
-                .max(0.)
-        } else {
-            border.top.get() as f32
-        };
-
-        let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
-
-        let hovering_in_tab_bar = match &self.current_mouse_event {
-            Some(event) => {
-                let mouse_y = event.coords.y as f32;
-                mouse_y >= tab_bar_y as f32 && mouse_y < tab_bar_y as f32 + tab_bar_height
-            }
-            None => false,
-        };
-
-        let new_tab_bar = TabBarState::new(
-            self.dimensions.pixel_width / self.render_metrics.cell_size.width as usize,
-            if hovering_in_tab_bar {
-                Some(self.last_mouse_coords.0)
-            } else {
-                None
-            },
-            &tabs,
-            &panes,
-            self.layout_is_effective_fullscreen(),
-            self.config.resolved_palette.tab_bar.as_ref(),
-            &self.config,
-            &self.left_status,
-            &self.right_status,
-        );
-        if new_tab_bar != self.tab_bar {
-            self.tab_bar = new_tab_bar;
-            self.invalidate_fancy_tab_bar();
-            self.invalidate_modal();
-            if let Some(window) = self.window.as_ref() {
-                window.invalidate();
-            }
-        }
-
         let num_tabs = window.len();
+        let key = self.capture_title_format_key(&window);
+        let inputs_changed = self.title_format_key.as_ref() != Some(&key);
+
+        let formatted = if inputs_changed {
+            self.title_format_key = Some(key);
+            let tabs = self.get_tab_information();
+            let panes = self.get_pane_information();
+            let active_tab = tabs.iter().find(|t| t.is_active).cloned();
+            let active_pane = panes.iter().find(|p| p.is_active).cloned();
+
+            let border = self.get_os_border();
+            let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
+            let tab_bar_y = if self.config.tab_bar_at_bottom {
+                ((self.dimensions.pixel_height as f32)
+                    - (tab_bar_height + border.bottom.get() as f32))
+                    .max(0.)
+            } else {
+                border.top.get() as f32
+            };
+
+            let hovering_in_tab_bar = match &self.current_mouse_event {
+                Some(event) => {
+                    let mouse_y = event.coords.y as f32;
+                    mouse_y >= tab_bar_y && mouse_y < tab_bar_y + tab_bar_height
+                }
+                None => false,
+            };
+
+            let new_tab_bar = TabBarState::new(
+                self.dimensions.pixel_width / self.render_metrics.cell_size.width.max(1) as usize,
+                if hovering_in_tab_bar {
+                    Some(self.last_mouse_coords.0)
+                } else {
+                    None
+                },
+                &tabs,
+                &panes,
+                self.layout_is_effective_fullscreen(),
+                self.config.resolved_palette.tab_bar.as_ref(),
+                &self.config,
+                &self.left_status,
+                &self.right_status,
+            );
+            if new_tab_bar != self.tab_bar {
+                self.tab_bar = new_tab_bar;
+                self.invalidate_fancy_tab_bar();
+                self.invalidate_modal();
+                if self.show_tab_bar {
+                    if let Some(window) = self.window.as_ref() {
+                        window.invalidate();
+                    }
+                }
+            }
+            Some((tabs, panes, active_tab, active_pane))
+        } else {
+            log::trace!(
+                "title inputs unchanged; skipping format-tab-title and format-window-title"
+            );
+            None
+        };
+
         if num_tabs == 0 {
             return;
         }
         drop(window);
 
+        let title = formatted.map(|(tabs, panes, active_tab, active_pane)| {
+            self.format_window_title(num_tabs, tabs, panes, active_tab, active_pane)
+        });
+
+        if let Some(window) = self.window.as_ref().cloned() {
+            if let Some(title) = title {
+                if title != self.last_window_title {
+                    self.last_window_title = title.clone();
+                    window.set_title(&title);
+                }
+            }
+
+            // If the number of tabs changed and caused the tab bar to
+            // hide/show, then we'll need to resize things. We only update
+            // what's needed for tab bar visibility to avoid the stutter
+            // caused by a full config_was_reloaded() call.
+            if self.sync_tab_bar_visibility_for_window_state("update_title:sync_tab_bar") {
+                let dimensions = self.dimensions;
+                self.apply_dimensions(&dimensions, None, &window, true);
+                window.invalidate();
+            }
+        }
+        self.schedule_next_status_update();
+    }
+
+    fn format_window_title(
+        &self,
+        num_tabs: usize,
+        tabs: Vec<TabInformation>,
+        panes: Vec<PaneInformation>,
+        active_tab: Option<TabInformation>,
+        active_pane: Option<PaneInformation>,
+    ) -> String {
         let title = match config::run_immediate_with_lua_config(|lua| {
             if let Some(lua) = lua {
                 let tabs = lua.create_sequence_from(tabs.clone().into_iter())?;
@@ -3368,29 +3461,11 @@ impl TermWindow {
             }
         };
 
-        let title = match self.input_broadcast_title_prefix() {
+        match self.input_broadcast_title_prefix() {
             Some(prefix) if title.is_empty() => prefix.to_string(),
             Some(prefix) => format!("{prefix} {title}"),
             None => title,
-        };
-
-        if let Some(window) = self.window.as_ref().cloned() {
-            if title != self.last_window_title {
-                self.last_window_title = title.clone();
-                window.set_title(&title);
-            }
-
-            // If the number of tabs changed and caused the tab bar to
-            // hide/show, then we'll need to resize things. We only update
-            // what's needed for tab bar visibility to avoid the stutter
-            // caused by a full config_was_reloaded() call.
-            if self.sync_tab_bar_visibility_for_window_state("update_title:sync_tab_bar") {
-                let dimensions = self.dimensions;
-                self.apply_dimensions(&dimensions, None, &window, true);
-                window.invalidate();
-            }
         }
-        self.schedule_next_status_update();
     }
 
     fn schedule_next_status_update(&mut self) {
@@ -3415,21 +3490,28 @@ impl TermWindow {
         if let Some(win) = self.window.as_ref() {
             let cursor = pos.pane.get_cursor_position();
             let top = pos.pane.get_dimensions().physical_top;
-            let tab_bar_height = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
+            let top_tab_bar = self.show_tab_bar && !self.config.tab_bar_at_bottom;
+            let top_bar_height = if top_tab_bar {
                 self.tab_bar_pixel_height().unwrap_or(0.)
             } else {
                 0.0
             };
-            let (padding_left, padding_top) = self.padding_left_top();
+            let effective_border_top = if top_tab_bar {
+                0.0
+            } else {
+                self.get_os_border().top.get() as f32
+            };
+            let (_, padding_top) = self.padding_left_top();
+            let content_left = self.content_left_inset();
+            let first_row_y = top_bar_height + padding_top + effective_border_top;
 
             let r = Rect::new(
                 Point::new(
                     (((cursor.x + pos.left) as isize).max(0) * self.render_metrics.cell_size.width)
-                        .add(padding_left as isize),
+                        .add(content_left as isize),
                     ((cursor.y + pos.top as isize - top).max(0)
                         * self.render_metrics.cell_size.height)
-                        .add(tab_bar_height as isize)
-                        .add(padding_top as isize),
+                        .add(first_row_y as isize),
                 ),
                 self.render_metrics.cell_size,
             );
@@ -4783,6 +4865,11 @@ impl TermWindow {
     }
 
     fn open_file_link_target(target: &FileLinkTarget) -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        if target.path.is_dir() && Self::try_open_path_with_default_app(&target.path)? {
+            return Ok(());
+        }
+
         if target.path.is_file() && Self::try_open_file_in_vscode(target)? {
             return Ok(());
         }

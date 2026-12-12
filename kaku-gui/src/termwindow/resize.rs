@@ -301,10 +301,16 @@ impl super::TermWindow {
             return;
         }
 
+        let key = super::render_metrics_key(&self.config, dimensions.dpi, font_scale);
+        if key == self.render_metrics_key {
+            return;
+        }
+
         let (prior_font, prior_dpi) = self.fonts.change_scaling(font_scale, dimensions.dpi);
         match RenderMetrics::new(&self.fonts) {
             Ok(metrics) => {
                 self.render_metrics = metrics;
+                self.render_metrics_key = key;
             }
             Err(err) => {
                 log::error!(

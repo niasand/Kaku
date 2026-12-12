@@ -23,8 +23,8 @@ use cocoa::appkit::{
 };
 use cocoa::base::*;
 use cocoa::foundation::{
-    NSArray, NSAutoreleasePool, NSFastEnumeration, NSInteger, NSNotFound, NSPoint, NSRect, NSSize,
-    NSString, NSUInteger,
+    NSArray, NSAutoreleasePool, NSInteger, NSNotFound, NSPoint, NSRect, NSSize, NSString,
+    NSUInteger,
 };
 use config::window::WindowLevel;
 use config::{is_light_color, ConfigHandle, RgbaColor, SrgbaTuple};
@@ -70,6 +70,8 @@ const ZOOM_HIDE_CONTENT_MS: u64 = 20;
 const FULLSCREEN_DISPLAY_CHANGE_OPENGL_PRESENT_DEFER_MS: u64 = 300;
 const WINDOWED_DISPLAY_CHANGE_OPENGL_PRESENT_DEFER_MS: u64 = 150;
 const MOVE_PERSIST_DELAY_SECS: f64 = 0.35;
+const NS_WINDOW_COLLECTION_BEHAVIOR_FULLSCREEN_ALLOWS_TILING_BITS: NSUInteger = 1 << 11;
+const NS_WINDOW_COLLECTION_BEHAVIOR_FULLSCREEN_DISALLOWS_TILING_BITS: NSUInteger = 1 << 12;
 // Keep these accessibility strings stable. Some voice input tools match
 // TextArea semantics and descriptions heuristically to decide whether the
 // view is editable text.
@@ -1069,6 +1071,9 @@ impl Window {
                 // No position memory/cascade: keep startup deterministic.
                 window.center();
             }
+            if explicit_initial_pos.is_none() {
+                fit_new_window_to_visible_frame(*window);
+            }
 
             window.setTitle_(*nsstring(&name));
             window.setAcceptsMouseMovedEvents_(YES);
@@ -1265,8 +1270,10 @@ impl WindowOps for Window {
         // fall back to the deferred spawn path otherwise.
         if let Some(conn) = Connection::get() {
             if let Some(handle) = conn.window_by_id(self.id) {
-                handle.borrow_mut().show();
-                return;
+                if let Ok(mut inner) = handle.try_borrow_mut() {
+                    inner.show();
+                    return;
+                }
             }
         }
         Connection::with_window_inner(self.id, |inner| {
@@ -2034,19 +2041,21 @@ impl WindowInner {
             let current_app = NSRunningApplication::currentApplication(nil);
             current_app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps);
 
-            // Stupid hack: adjust the window style mask and set it back
-            // to what it was.
-            // Without this, the CAMetalLayer used by webgpu seems to get
-            // stuck with a scale factor of 2 despite us having configured 1.
-            self.window
-                .setStyleMask_(NSWindowStyleMask::NSBorderlessWindowMask);
+            if !self.is_fullscreen() {
+                // Stupid hack: adjust the window style mask and set it back
+                // to what it was.
+                // Without this, the CAMetalLayer used by webgpu seems to get
+                // stuck with a scale factor of 2 despite us having configured 1.
+                self.window
+                    .setStyleMask_(NSWindowStyleMask::NSBorderlessWindowMask);
 
-            apply_decorations_to_window(
-                &self.window,
-                self.config.window_decorations,
-                self.config.integrated_title_button_style,
-                self.config.native_macos_fullscreen_mode,
-            );
+                apply_decorations_to_window(
+                    &self.window,
+                    self.config.window_decorations,
+                    self.config.integrated_title_button_style,
+                    self.config.native_macos_fullscreen_mode,
+                );
+            }
 
             self.update_titlebar_background();
             apply_window_appearance(&self.window, &self.config);
@@ -2182,15 +2191,34 @@ impl WindowInner {
             let frame = NSView::frame(*self.view as *mut _);
             let backing_frame = NSView::convertRectToBacking(*self.view as *mut _, frame);
             let scale = backing_frame.size.width / frame.size.width;
+            let size = NSSize::new(width as f64 / scale, height as f64 / scale);
 
-            NSWindow::setContentSize_(
-                *self.window,
-                NSSize::new(width as f64 / scale, height as f64 / scale),
-            );
+            if let Some(fitted) = self.screen_fitted_content_resize_frame(size) {
+                self.window.setFrame_display_(fitted, YES);
+                WindowView::did_resize(&mut **self.view, sel!(windowDidResize:), nil);
+            } else {
+                NSWindow::setContentSize_(*self.window, size);
+            }
 
             // setContentSize_ doesn't explicitly invalidate,
             // so we need to do it ourselves
             self.invalidate();
+        }
+    }
+
+    fn screen_fitted_content_resize_frame(&mut self, content_size: NSSize) -> Option<NSRect> {
+        if self.is_fullscreen() {
+            return None;
+        }
+        unsafe {
+            let window_frame = NSWindow::frame(*self.window);
+            let content_frame = NSWindow::contentRectForFrameRect_(*self.window, window_frame);
+            let frame_size = NSSize::new(
+                content_size.width + window_frame.size.width - content_frame.size.width,
+                content_size.height + window_frame.size.height - content_frame.size.height,
+            );
+            let visible = visible_frame_for_window(*self.window)?;
+            content_resize_frame(window_frame, frame_size, visible)
         }
     }
 
@@ -2335,6 +2363,136 @@ fn effective_decorations(
     decorations
 }
 
+fn nsrect_approx_eq(a: NSRect, b: NSRect, eps: f64) -> bool {
+    (a.origin.x - b.origin.x).abs() <= eps
+        && (a.origin.y - b.origin.y).abs() <= eps
+        && (a.size.width - b.size.width).abs() <= eps
+        && (a.size.height - b.size.height).abs() <= eps
+}
+
+fn visible_frame_for_window(window: id) -> Option<NSRect> {
+    unsafe {
+        let screen: id = msg_send![window, screen];
+        let screen = if !screen.is_null() {
+            screen
+        } else {
+            NSScreen::mainScreen(nil)
+        };
+        if screen.is_null() {
+            return None;
+        }
+        Some(msg_send![screen, visibleFrame])
+    }
+}
+
+fn fit_frame_to_visible_frame(frame: NSRect, visible_frame: NSRect) -> Option<NSRect> {
+    if visible_frame.size.width <= 0.0 || visible_frame.size.height <= 0.0 {
+        return None;
+    }
+
+    let mut adjusted = frame;
+    adjusted.size.width = adjusted.size.width.min(visible_frame.size.width);
+    adjusted.size.height = adjusted.size.height.min(visible_frame.size.height);
+
+    let visible_max_x = visible_frame.origin.x + visible_frame.size.width;
+    let visible_max_y = visible_frame.origin.y + visible_frame.size.height;
+
+    if adjusted.origin.x < visible_frame.origin.x {
+        adjusted.origin.x = visible_frame.origin.x;
+    }
+    if adjusted.origin.y < visible_frame.origin.y {
+        adjusted.origin.y = visible_frame.origin.y;
+    }
+    if adjusted.origin.x + adjusted.size.width > visible_max_x {
+        adjusted.origin.x = visible_max_x - adjusted.size.width;
+    }
+    if adjusted.origin.y + adjusted.size.height > visible_max_y {
+        adjusted.origin.y = visible_max_y - adjusted.size.height;
+    }
+
+    if nsrect_approx_eq(frame, adjusted, 0.5) {
+        None
+    } else {
+        Some(adjusted)
+    }
+}
+
+fn content_resize_frame(
+    current: NSRect,
+    frame_size: NSSize,
+    visible_frame: NSRect,
+) -> Option<NSRect> {
+    let top = current.origin.y + current.size.height;
+    let anchored = NSRect::new(
+        NSPoint::new(current.origin.x, top - frame_size.height),
+        frame_size,
+    );
+    let visible_max_x = visible_frame.origin.x + visible_frame.size.width;
+    let visible_max_y = visible_frame.origin.y + visible_frame.size.height;
+    let left = (visible_frame.origin.x - current.origin.x).max(0.0);
+    let right = (current.origin.x + current.size.width - visible_max_x).max(0.0);
+    let bottom = (visible_frame.origin.y - current.origin.y).max(0.0);
+    let above = (top - visible_max_y).max(0.0);
+    let allowed = NSRect::new(
+        NSPoint::new(
+            visible_frame.origin.x - left,
+            visible_frame.origin.y - bottom,
+        ),
+        NSSize::new(
+            visible_frame.size.width + left + right,
+            visible_frame.size.height + bottom + above,
+        ),
+    );
+    fit_frame_to_visible_frame(anchored, allowed)
+}
+
+fn fit_new_window_to_visible_frame(window: id) {
+    unsafe {
+        let frame = NSWindow::frame(window);
+        if let Some(fitted) = visible_frame_for_window(window)
+            .and_then(|visible| fit_frame_to_visible_frame(frame, visible))
+        {
+            NSWindow::setFrame_display_(window, fitted, NO);
+        }
+    }
+}
+
+fn fullscreen_allows_tiling_behavior() -> appkit::NSWindowCollectionBehavior {
+    unsafe {
+        appkit::NSWindowCollectionBehavior::from_bits_unchecked(
+            NS_WINDOW_COLLECTION_BEHAVIOR_FULLSCREEN_ALLOWS_TILING_BITS,
+        )
+    }
+}
+
+fn fullscreen_disallows_tiling_behavior() -> appkit::NSWindowCollectionBehavior {
+    unsafe {
+        appkit::NSWindowCollectionBehavior::from_bits_unchecked(
+            NS_WINDOW_COLLECTION_BEHAVIOR_FULLSCREEN_DISALLOWS_TILING_BITS,
+        )
+    }
+}
+
+fn native_macos_fullscreen_collection_behavior(
+    mut behavior: appkit::NSWindowCollectionBehavior,
+    native_macos_fullscreen_mode: bool,
+) -> appkit::NSWindowCollectionBehavior {
+    let primary = appkit::NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenPrimary;
+    let auxiliary =
+        appkit::NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenAuxiliary;
+    let allows_tiling = fullscreen_allows_tiling_behavior();
+    let disallows_tiling = fullscreen_disallows_tiling_behavior();
+
+    if native_macos_fullscreen_mode {
+        behavior.remove(auxiliary | disallows_tiling);
+        behavior.insert(primary | allows_tiling);
+    } else {
+        behavior.remove(primary | auxiliary | allows_tiling | disallows_tiling);
+    }
+
+    behavior
+}
+
 fn apply_decorations_to_window(
     window: &StrongPtr,
     decorations: WindowDecorations,
@@ -2345,22 +2503,10 @@ fn apply_decorations_to_window(
     let decorations = effective_decorations(decorations, integrated_title_button_style);
     unsafe {
         window.setStyleMask_(mask);
-        let mut behavior = window.collectionBehavior();
-        if native_macos_fullscreen_mode {
-            behavior.remove(
-                appkit::NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenAuxiliary,
-            );
-            behavior.insert(
-                appkit::NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenPrimary,
-            );
-            window.setCollectionBehavior_(behavior);
-        } else {
-            behavior.remove(
-                appkit::NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenPrimary
-                    | appkit::NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenAuxiliary,
-            );
-            window.setCollectionBehavior_(behavior);
-        }
+        window.setCollectionBehavior_(native_macos_fullscreen_collection_behavior(
+            window.collectionBehavior(),
+            native_macos_fullscreen_mode,
+        ));
 
         let hidden = if decorations.contains(WindowDecorations::TITLE)
             || decorations.contains(WindowDecorations::INTEGRATED_BUTTONS)
@@ -2621,7 +2767,16 @@ extern "C" {
 enum TranslateStatus {
     Composing(String),
     Composed(String),
+    ComposedThenComposing(String, String),
     NotDead,
+}
+
+fn chained_dead_key_status(text: String, composing: String) -> TranslateStatus {
+    if text.is_empty() {
+        TranslateStatus::Composing(composing)
+    } else {
+        TranslateStatus::ComposedThenComposing(text, composing)
+    }
 }
 
 /// Represents the current keyboard layout.
@@ -2750,81 +2905,162 @@ impl Inner {
         modifier_flags: NSEventModifierFlags,
         force_dead_keys: bool,
     ) -> anyhow::Result<TranslateStatus> {
-        let keyboard = Keyboard::new();
-
-        let mods = key_modifiers(modifier_flags);
-
         let config = &self.config;
+        let use_dead_keys = dead_keys_enabled(
+            config.use_dead_keys,
+            force_dead_keys,
+            key_modifiers(modifier_flags),
+            config.send_composed_key_when_left_alt_is_pressed,
+            config.send_composed_key_when_right_alt_is_pressed,
+        );
+        translate_dead_key_sequence(
+            &Keyboard::new(),
+            &mut self.dead_pending,
+            virtual_key_code,
+            modifier_flags,
+            use_dead_keys,
+        )
+    }
+}
 
-        let use_dead_keys = if !config.use_dead_keys {
-            false
-        } else if force_dead_keys {
-            true
-        } else if mods.contains(Modifiers::LEFT_ALT) {
-            config.send_composed_key_when_left_alt_is_pressed
-        } else if mods.contains(Modifiers::RIGHT_ALT) {
-            config.send_composed_key_when_right_alt_is_pressed
-        } else {
-            true
-        };
+fn dead_keys_enabled(
+    use_dead_keys: bool,
+    force_dead_keys: bool,
+    mods: Modifiers,
+    send_composed_key_when_left_alt_is_pressed: bool,
+    send_composed_key_when_right_alt_is_pressed: bool,
+) -> bool {
+    if !use_dead_keys {
+        false
+    } else if force_dead_keys {
+        true
+    } else if mods.contains(Modifiers::LEFT_ALT) {
+        send_composed_key_when_left_alt_is_pressed
+    } else if mods.contains(Modifiers::RIGHT_ALT) {
+        send_composed_key_when_right_alt_is_pressed
+    } else {
+        true
+    }
+}
 
-        if let Some(DeadKeyState { dead_state }) = self.dead_pending.take() {
-            let result = keyboard.translate(TranslateParams {
+fn translate_dead_key_sequence(
+    keyboard: &Keyboard,
+    dead_pending: &mut Option<DeadKeyState>,
+    virtual_key_code: u16,
+    modifier_flags: NSEventModifierFlags,
+    use_dead_keys: bool,
+) -> anyhow::Result<TranslateStatus> {
+    if let Some(DeadKeyState { dead_state }) = dead_pending.take() {
+        let result = keyboard.translate(TranslateParams {
+            virtual_key_code,
+            modifier_flags,
+            dead_state,
+            ignore_dead_keys: false,
+            display: false,
+        })?;
+
+        if result
+            .text
+            .chars()
+            .any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
+        {
+            return legacy_dead_key_resolution(
+                keyboard,
                 virtual_key_code,
                 modifier_flags,
                 dead_state,
-                ignore_dead_keys: false,
-                display: true,
-            })?;
-
-            // If length == 0 it means that they double-pressed the dead key.
-            // We treat that the same as the dead key disabled state:
-            // we want to clock through a space keypress so that we clear
-            // the state and output the original keypress.
-            let generate_space = !use_dead_keys || result.text.len() == 0;
-
-            if generate_space {
-                // synthesize a SPACE press to
-                // elicit the underlying key code and get out
-                // of the dead key state
-                let result = keyboard.translate(TranslateParams {
-                    virtual_key_code,
-                    modifier_flags,
-                    dead_state: result.dead_state,
-                    ignore_dead_keys: false,
-                    display: false,
-                })?;
-                Ok(TranslateStatus::Composed(result.text))
-            } else {
-                Ok(TranslateStatus::Composed(result.text))
-            }
-        } else if use_dead_keys {
-            let result = keyboard.translate(TranslateParams {
-                virtual_key_code,
-                modifier_flags,
-                dead_state: 0,
-                ignore_dead_keys: false,
-                display: false,
-            })?;
-
-            self.dead_pending.replace(DeadKeyState {
-                dead_state: result.dead_state,
-            });
-
-            // Get the non-dead-key rendition to show as the composing state
-            let composing = keyboard.translate(TranslateParams {
-                virtual_key_code,
-                modifier_flags,
-                dead_state: 0,
-                ignore_dead_keys: true,
-                display: true,
-            })?;
-
-            Ok(TranslateStatus::Composing(composing.text))
-        } else {
-            Ok(TranslateStatus::NotDead)
+                use_dead_keys,
+            );
         }
+
+        if use_dead_keys {
+            if let Some(composing) =
+                dead_key_composing_text(keyboard, virtual_key_code, modifier_flags)?
+            {
+                dead_pending.replace(DeadKeyState {
+                    dead_state: result.dead_state,
+                });
+                return Ok(chained_dead_key_status(result.text, composing));
+            }
+        }
+        Ok(TranslateStatus::Composed(result.text))
+    } else if use_dead_keys {
+        let result = keyboard.translate(TranslateParams {
+            virtual_key_code,
+            modifier_flags,
+            dead_state: 0,
+            ignore_dead_keys: false,
+            display: false,
+        })?;
+
+        dead_pending.replace(DeadKeyState {
+            dead_state: result.dead_state,
+        });
+
+        let composing = keyboard.translate(TranslateParams {
+            virtual_key_code,
+            modifier_flags,
+            dead_state: 0,
+            ignore_dead_keys: true,
+            display: true,
+        })?;
+
+        Ok(TranslateStatus::Composing(composing.text))
+    } else {
+        Ok(TranslateStatus::NotDead)
     }
+}
+
+fn legacy_dead_key_resolution(
+    keyboard: &Keyboard,
+    virtual_key_code: u16,
+    modifier_flags: NSEventModifierFlags,
+    dead_state: u32,
+    use_dead_keys: bool,
+) -> anyhow::Result<TranslateStatus> {
+    let result = keyboard.translate(TranslateParams {
+        virtual_key_code,
+        modifier_flags,
+        dead_state,
+        ignore_dead_keys: false,
+        display: true,
+    })?;
+    if !use_dead_keys || result.text.is_empty() {
+        let result = keyboard.translate(TranslateParams {
+            virtual_key_code,
+            modifier_flags,
+            dead_state: result.dead_state,
+            ignore_dead_keys: false,
+            display: false,
+        })?;
+        return Ok(TranslateStatus::Composed(result.text));
+    }
+    Ok(TranslateStatus::Composed(result.text))
+}
+
+fn dead_key_composing_text(
+    keyboard: &Keyboard,
+    virtual_key_code: u16,
+    modifier_flags: NSEventModifierFlags,
+) -> anyhow::Result<Option<String>> {
+    let fresh = keyboard.translate(TranslateParams {
+        virtual_key_code,
+        modifier_flags,
+        dead_state: 0,
+        ignore_dead_keys: false,
+        display: false,
+    })?;
+    if !fresh.text.is_empty() || fresh.dead_state == 0 {
+        return Ok(None);
+    }
+    let composing = keyboard.translate(TranslateParams {
+        virtual_key_code,
+        modifier_flags,
+        dead_state: 0,
+        ignore_dead_keys: true,
+        display: true,
+    })?;
+    Ok(Some(composing.text))
 }
 
 const VIEW_CLS_NAME: &str = "KakuWindowView";
@@ -4410,6 +4646,22 @@ impl WindowView {
                         events.dispatch(WindowEvent::KeyEvent(event));
                         return;
                     }
+                    Ok(TranslateStatus::ComposedThenComposing(translated, composing)) => {
+                        let events = inner.events.clone();
+                        drop(inner);
+                        events.dispatch(WindowEvent::KeyEvent(KeyEvent {
+                            key: KeyCode::composed(&translated),
+                            modifiers: Modifiers::NONE,
+                            leds: KeyboardLedStatus::empty(),
+                            repeat_count: 1,
+                            key_is_down,
+                            raw: None,
+                        }));
+                        events.dispatch(WindowEvent::AdviseDeadKeyStatus(
+                            DeadKeyStatus::Composing(composing),
+                        ));
+                        return;
+                    }
                     Ok(TranslateStatus::NotDead) => {
                         // Turned out that while it would have been a dead
                         // key combo, our send_composed_key_when_XXX settings
@@ -4471,7 +4723,6 @@ impl WindowView {
                 let mut inner = myself.inner.borrow_mut();
                 inner.key_is_down.replace(key_is_down);
                 inner.ime_state = ImeDisposition::None;
-                inner.ime_text.clear();
             }
 
             unsafe {
@@ -5315,52 +5566,74 @@ impl WindowView {
         }
     }
 
-    extern "C" fn dragging_entered(this: &mut Object, _: Sel, sender: id) -> BOOL {
-        if let Some(this) = Self::get_this(this) {
-            let pb: id = unsafe { msg_send![sender, draggingPasteboard] };
-            if pb.is_null() {
-                return NO;
-            }
-
-            let filenames =
-                unsafe { NSPasteboard::propertyListForType(pb, appkit::NSFilenamesPboardType) };
-            if filenames.is_null() {
-                return NO;
-            }
-
-            let paths = unsafe { filenames.iter() }
-                .map(|file| unsafe {
-                    let path = nsstring_to_str(file);
-                    PathBuf::from(path)
-                })
-                .collect::<Vec<_>>();
-            this.dispatch_event(WindowEvent::DraggedFile(paths));
+    unsafe fn extract_dragged_file_paths_from_plist(filenames: id) -> Vec<PathBuf> {
+        if filenames.is_null() {
+            return Vec::new();
         }
-        YES
+        let is_array: BOOL = msg_send![filenames, isKindOfClass: class!(NSArray)];
+        if is_array == NO {
+            return Vec::new();
+        }
+        let count = filenames.count();
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let file: id = filenames.objectAtIndex(i);
+            if file.is_null() {
+                continue;
+            }
+            let is_str: BOOL = msg_send![file, isKindOfClass: class!(NSString)];
+            let is_attr_str: BOOL = if is_str == YES {
+                NO
+            } else {
+                msg_send![file, isKindOfClass: class!(NSAttributedString)]
+            };
+            if is_str == NO && is_attr_str == NO {
+                continue;
+            }
+            let path = nsstring_to_str(file);
+            if !path.is_empty() {
+                paths.push(PathBuf::from(path));
+            }
+        }
+        paths
+    }
+
+    unsafe fn extract_dragged_file_paths(sender: id) -> Vec<PathBuf> {
+        if sender.is_null() {
+            return Vec::new();
+        }
+        let pb: id = msg_send![sender, draggingPasteboard];
+        if pb.is_null() {
+            return Vec::new();
+        }
+        let filenames = NSPasteboard::propertyListForType(pb, appkit::NSFilenamesPboardType);
+        Self::extract_dragged_file_paths_from_plist(filenames)
+    }
+
+    extern "C" fn dragging_entered(this: &mut Object, _: Sel, sender: id) -> NSUInteger {
+        const NS_DRAG_OPERATION_NONE: NSUInteger = 0;
+        const NS_DRAG_OPERATION_COPY: NSUInteger = 1;
+        if let Some(this) = Self::get_this(this) {
+            let paths = unsafe { Self::extract_dragged_file_paths(sender) };
+            if paths.is_empty() {
+                return NS_DRAG_OPERATION_NONE;
+            }
+            this.dispatch_event(WindowEvent::DraggedFile(paths));
+            return NS_DRAG_OPERATION_COPY;
+        }
+        NS_DRAG_OPERATION_NONE
     }
 
     extern "C" fn perform_drag_operation(this: &mut Object, _: Sel, sender: id) -> BOOL {
         if let Some(this) = Self::get_this(this) {
-            let pb: id = unsafe { msg_send![sender, draggingPasteboard] };
-            if pb.is_null() {
+            let paths = unsafe { Self::extract_dragged_file_paths(sender) };
+            if paths.is_empty() {
                 return NO;
             }
-
-            let filenames =
-                unsafe { NSPasteboard::propertyListForType(pb, appkit::NSFilenamesPboardType) };
-            if filenames.is_null() {
-                return NO;
-            }
-
-            let paths = unsafe { filenames.iter() }
-                .map(|file| unsafe {
-                    let path = nsstring_to_str(file);
-                    PathBuf::from(path)
-                })
-                .collect::<Vec<_>>();
             this.dispatch_event(WindowEvent::DroppedFile(paths));
+            return YES;
         }
-        YES
+        NO
     }
 
     fn get_this(this: &Object) -> Option<&mut Self> {
@@ -5699,7 +5972,7 @@ impl WindowView {
             );
             cls.add_method(
                 sel!(draggingEntered:),
-                Self::dragging_entered as extern "C" fn(&mut Object, Sel, id) -> BOOL,
+                Self::dragging_entered as extern "C" fn(&mut Object, Sel, id) -> NSUInteger,
             );
             cls.add_method(
                 sel!(performDragOperation:),

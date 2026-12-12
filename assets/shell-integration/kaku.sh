@@ -524,8 +524,10 @@ __wezterm_semantic_precmd() {
     # position adjustment is already performed ble.sh so unnecessary here.  We
     # here only perform StartPrompt.
     printf "\033]133;P\007"
-  else
+  elif [[ -n "${ZSH_NAME-}" ]]; then
     printf "\033]133;A;cl=m;aid=%s\007" "$$"
+  else
+    printf "\033]133;A;cl=m;aid=%s;redraw=0\007" "$$"
   fi
   __wezterm_semantic_precmd_executing=0
 }

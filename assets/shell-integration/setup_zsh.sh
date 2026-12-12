@@ -147,23 +147,29 @@ install_kaku_terminfo() {
 		return
 	fi
 
-	# If available in system/user databases already, no-op.
-	if infocmp kaku >/dev/null 2>&1; then
-		return
-	fi
-
 	local target_dir="$HOME/.terminfo"
 	local compiled_entry="$RESOURCES_DIR/terminfo/6b/kaku"
 	local source_entry=""
 
+	# Skip when kaku terminfo is already present and up to date.
+	if infocmp kaku >/dev/null 2>&1; then
+		if [[ -f "$compiled_entry" && -f "$target_dir/6b/kaku" ]]; then
+			cmp -s "$compiled_entry" "$target_dir/6b/kaku" && return
+		elif [[ ! -f "$target_dir/6b/kaku" ]] || [[ "$(infocmp kaku 2>/dev/null)" == *'Se=\E[0 q'* ]]; then
+			return
+		fi
+	fi
+
 	# App bundles include compiled terminfo entries under Resources/terminfo.
 	if [[ -f "$compiled_entry" ]]; then
-		if mkdir -p "$target_dir/6b" 2>/dev/null && cp "$compiled_entry" "$target_dir/6b/kaku" 2>/dev/null; then
+		local tmp_entry="$target_dir/6b/.kaku.$$"
+		if mkdir -p "$target_dir/6b" 2>/dev/null && cp "$compiled_entry" "$tmp_entry" 2>/dev/null && mv -f "$tmp_entry" "$target_dir/6b/kaku" 2>/dev/null; then
 			if infocmp kaku >/dev/null 2>&1; then
 				echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Installed kaku terminfo ${NC}(~/.terminfo)${NC}"
 				return
 			fi
 		else
+			rm -f "$tmp_entry" 2>/dev/null || true
 			echo -e "${YELLOW}Warning: could not copy compiled terminfo entry to ~/.terminfo, continuing.${NC}"
 		fi
 	fi
@@ -580,7 +586,9 @@ alias egrep='grep -E --color=auto'
 alias fgrep='grep -F --color=auto'
 
 # Common Git Aliases (The Essentials)
-alias g='git'
+if ! (( \$+commands[g] || \$+functions[g] || \$+aliases[g] )); then
+    alias g='git'
+fi
 alias ga='git add'
 alias gaa='git add --all'
 alias gb='git branch'
@@ -743,12 +751,19 @@ if ! (( \${+functions[_zsh_highlight]} )) && [[ -f "\$KAKU_ZSH_DIR/plugins/fast-
         typeset -gA FAST_HIGHLIGHT_STYLES
         FAST_HIGHLIGHT_STYLES[comment]='fg=244'
 
+        # Disable FSH git chroma so typing git refs does not spawn synchronous git subprocesses (#647).
+        unset 'FAST_HIGHLIGHT[chroma-git]'
+
         # Remove this hook after first run
         precmd_functions=("\${precmd_functions[@]:#fast_syntax_highlighting_defer}")
     }
 
     # Hook into precmd (runs before prompt is displayed)
     precmd_functions+=(fast_syntax_highlighting_defer)
+fi
+
+if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+    (( \${+POWERLEVEL9K_TERM_SHELL_INTEGRATION} )) || typeset -g POWERLEVEL9K_TERM_SHELL_INTEGRATION=true
 fi
 
 # Kaku AI fix hooks (error-only):
