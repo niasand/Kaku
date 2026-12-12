@@ -233,6 +233,7 @@ impl ScreenOrAlt {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn resize(
         &mut self,
         size: TerminalSize,
@@ -240,9 +241,15 @@ impl ScreenOrAlt {
         cursor_alt: CursorPosition,
         seqno: SequenceNo,
         is_conpty: bool,
+        marks: &mut [(StableRowIndex, usize)],
+        prompt: Option<StableRowIndex>,
     ) -> (CursorPosition, CursorPosition) {
-        let cursor_main = self.screen.resize(size, cursor_main, seqno, is_conpty);
-        let cursor_alt = self.alt_screen.resize(size, cursor_alt, seqno, is_conpty);
+        let cursor_main = self
+            .screen
+            .resize(size, cursor_main, seqno, is_conpty, marks, prompt);
+        let cursor_alt = self
+            .alt_screen
+            .resize(size, cursor_alt, seqno, is_conpty, &mut [], None);
         (cursor_main, cursor_alt)
     }
 
@@ -422,6 +429,9 @@ pub struct TerminalState {
 
     kitty_img: KittyImageState,
     seqno: SequenceNo,
+    /// The seqno of the last batch of output that could change what the
+    /// terminal draws; see `action_changes_display`.
+    visible_seqno: SequenceNo,
 
     /// The unicode version that is in effect
     unicode_version: UnicodeVersion,
@@ -460,6 +470,9 @@ pub struct TerminalState {
     /// Stable row index where the last command's output started (OSC 133 C).
     /// Used to extract the output region when building AI context.
     last_command_output_start: Option<StableRowIndex>,
+
+    last_prompt_start: Option<(StableRowIndex, usize)>,
+    shell_redraws_prompt: bool,
 }
 
 #[derive(Debug)]
@@ -640,6 +653,7 @@ impl TerminalState {
             user_vars: HashMap::new(),
             kitty_img: Default::default(),
             seqno,
+            visible_seqno: seqno,
             unicode_version,
             unicode_version_stack: vec![],
             suppress_initial_title_change: false,
@@ -654,6 +668,8 @@ impl TerminalState {
             primary_peek: false,
             last_command_status: None,
             last_command_output_start: None,
+            last_prompt_start: None,
+            shell_redraws_prompt: true,
         }
     }
 
@@ -668,6 +684,13 @@ impl TerminalState {
 
     pub fn increment_seqno(&mut self) {
         self.seqno += 1;
+    }
+
+    /// The seqno of the last output that could change what is drawn.
+    /// Output made only of titles, user vars, the working directory or
+    /// progress leaves it alone, so a renderer can skip repainting for it.
+    pub fn visible_seqno(&self) -> SequenceNo {
+        self.visible_seqno
     }
 
     pub fn set_config(&mut self, config: Arc<dyn TerminalConfiguration>) {
@@ -1009,13 +1032,35 @@ impl TerminalState {
             )
         };
 
+        let mut marks: Vec<(StableRowIndex, usize)> = self
+            .last_prompt_start
+            .into_iter()
+            .chain(self.last_command_output_start.map(|row| (row, 0)))
+            .collect();
+        let prompt = match (self.last_prompt_start, self.last_command_output_start) {
+            (Some((row, 0)), None)
+                if self.shell_redraws_prompt && !self.screen.alt_screen_is_active =>
+            {
+                Some(row)
+            }
+            _ => None,
+        };
         let (adjusted_cursor_main, adjusted_cursor_alt) = self.screen.resize(
             size,
             cursor_main,
             cursor_alt,
             self.seqno,
             self.enable_conpty_quirks,
+            &mut marks,
+            prompt,
         );
+        let mut marks = marks.into_iter();
+        if self.last_prompt_start.is_some() {
+            self.last_prompt_start = marks.next();
+        }
+        if self.last_command_output_start.is_some() {
+            self.last_command_output_start = marks.next().map(|(row, _)| row);
+        }
         self.top_and_bottom_margins = 0..size.rows as i64;
         self.left_and_right_margins = 0..size.cols;
         self.pixel_height = size.pixel_height;
@@ -2057,7 +2102,12 @@ impl TerminalState {
                     self.primary_peek = false;
                     self.screen.activate_primary_screen(self.seqno);
                     self.dec_restore_cursor();
-                    self.cursor_visible = self.saved_cursor_visible;
+                    // Only ever bring a hidden cursor back. Visibility is
+                    // global in xterm; the save rescues a TUI that exits
+                    // without showing it, but must not re-hide a cursor the
+                    // app showed before leaving (sshs: ?25l ?1049h .. ?25h
+                    // ?1049l, #631).
+                    self.cursor_visible |= self.saved_cursor_visible;
                 }
             }
             Mode::SaveDecPrivateMode(DecPrivateMode::Code(n))
@@ -2124,56 +2174,6 @@ impl TerminalState {
         }
     }
 
-    fn checksum_rectangle(&mut self, left: u32, top: u32, right: u32, bottom: u32) -> u16 {
-        let y_origin = if self.dec_origin_mode {
-            self.top_and_bottom_margins.start
-        } else {
-            0
-        } as u32;
-        let x_origin = if self.dec_origin_mode {
-            self.left_and_right_margins.start
-        } else {
-            0
-        };
-        let screen = self.screen_mut();
-        let mut checksum = 0;
-        /*
-        debug!(
-            "checksum left={} top={} right={} bottom={}",
-            left as usize + x_origin,
-            top + y_origin,
-            right as usize + x_origin,
-            bottom + y_origin
-        );
-        */
-
-        for y in top..=bottom {
-            let line_idx = screen.phys_row(VisibleRowIndex::from(y_origin + y));
-            let line = screen.line_mut(line_idx);
-            for cell in line.visible_cells().skip(x_origin + left as usize) {
-                if cell.cell_index() > x_origin + right as usize {
-                    break;
-                }
-
-                let ch = cell.str().chars().next().unwrap() as u32;
-                // debug!("y={} col={} ch={:x} cell={:?}", y + y_origin, col, ch, cell);
-
-                checksum += u16::from(ch as u8);
-            }
-        }
-
-        // Treat uninitialized cells as spaces.
-        // The concept of uninitialized cells in wezterm is not the same as that on VT520 or that
-        // on xterm, so, to prevent a lot of noise in esctest, treat them as spaces, at least when
-        // asking for the checksum of a single cell (which is what esctest does).
-        // See: https://github.com/wezterm/wezterm/pull/4565
-        if checksum == 0 {
-            32u16
-        } else {
-            checksum
-        }
-    }
-
     fn perform_csi_window(&mut self, window: Window) {
         match window {
             Window::ReportTextAreaSizeCells => {
@@ -2229,26 +2229,8 @@ impl TerminalState {
                 }
             }
 
-            Window::ChecksumRectangularArea {
-                request_id,
-                top,
-                left,
-                bottom,
-                right,
-                ..
-            } => {
-                let checksum = self.checksum_rectangle(
-                    left.as_zero_based(),
-                    top.as_zero_based(),
-                    right.as_zero_based(),
-                    bottom.as_zero_based(),
-                );
-                self.write_fmt_to_pty(
-                    "window checksum rectangular area",
-                    format_args!("\x1bP{}!~{:04x}\x1b\\", request_id, checksum),
-                );
-                self.flush_pty("window checksum rectangular area");
-            }
+            // DECRQCRA is never answered to prevent screen-content leakage (WezTerm #7701).
+            Window::ChecksumRectangularArea { .. } => {}
             Window::ResizeWindowCells { .. } => {
                 // We don't allow the application to change the window size; that's
                 // up to the user!
@@ -2932,5 +2914,26 @@ impl TerminalState {
 
     pub fn get_last_command_output_start(&self) -> Option<StableRowIndex> {
         self.last_command_output_start
+    }
+
+    pub fn get_last_prompt_start(&self) -> Option<(StableRowIndex, usize)> {
+        self.last_prompt_start
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn embedded_terminfo_resets_cursor_to_configured_default() {
+        assert!(DB.raw("Tc").is_some());
+        assert_eq!(
+            DB.raw("Se").and_then(|v| match v {
+                terminfo::Value::String(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            }),
+            Some(&b"\x1b[0 q"[..])
+        );
     }
 }

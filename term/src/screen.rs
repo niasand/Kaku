@@ -113,11 +113,13 @@ impl Screen {
         cursor_x: usize,
         cursor_y: PhysRowIndex,
         seqno: SequenceNo,
+        marks: &mut [Option<(PhysRowIndex, usize)>],
     ) -> (usize, PhysRowIndex) {
         let mut rewrapped = VecDeque::new();
         let mut logical_line: Option<Line> = None;
         let mut logical_cursor_x: Option<usize> = None;
         let mut adjusted_cursor = (cursor_x, cursor_y);
+        let mut logical_marks: Vec<Option<usize>> = vec![None; marks.len()];
 
         for (phys_idx, mut line) in self.lines.drain(..).enumerate() {
             line.update_last_change_seqno(seqno);
@@ -125,6 +127,15 @@ impl Screen {
 
             if was_wrapped {
                 line.set_last_cell_was_wrapped(false, seqno);
+            }
+
+            let prior_len = logical_line.as_ref().map_or(0, Line::len);
+            for (mark, logical) in marks.iter().zip(logical_marks.iter_mut()) {
+                if let Some((y, x)) = mark {
+                    if *y == phys_idx {
+                        *logical = Some(x + prior_len);
+                    }
+                }
             }
 
             let line = match logical_line.take() {
@@ -146,6 +157,12 @@ impl Screen {
             if was_wrapped {
                 logical_line.replace(line);
                 continue;
+            }
+
+            for (mark, logical) in marks.iter_mut().zip(logical_marks.iter_mut()) {
+                if let Some(x) = logical.take() {
+                    *mark = Some((rewrapped.len() + x / physical_cols, x % physical_cols));
+                }
             }
 
             if let Some(x) = logical_cursor_x.take() {
@@ -205,6 +222,8 @@ impl Screen {
         cursor: CursorPosition,
         seqno: SequenceNo,
         is_conpty: bool,
+        marks: &mut [(StableRowIndex, usize)],
+        prompt: Option<StableRowIndex>,
     ) -> CursorPosition {
         let physical_rows = size.rows.max(1);
         let physical_cols = size.cols.max(1);
@@ -225,7 +244,8 @@ impl Screen {
         // this avoids growing the scrollback size when rapidly switching between normal and
         // maximized states.
         let cursor_phys = self.phys_row(cursor.y);
-        let max_prune = self.lines.len().saturating_sub(self.physical_rows);
+        let first_visible = self.lines.len().saturating_sub(self.physical_rows);
+        let max_prune = first_visible;
         let mut pruned = 0;
         for _ in cursor_phys + 1..self.lines.len() {
             if pruned >= max_prune {
@@ -246,7 +266,67 @@ impl Screen {
             // screen (hence the check for allow_scrollback), to avoid
             // conflicting screen updates with full screen apps.
             if self.allow_scrollback {
-                self.rewrap_lines(physical_cols, physical_rows, cursor.x, cursor_phys, seqno)
+                let mut phys_marks: Vec<Option<(PhysRowIndex, usize)>> = marks
+                    .iter()
+                    .map(|&(row, x)| self.stable_row_to_phys(row).map(|y| (y, x)))
+                    .collect();
+                let prompt_start = prompt
+                    .and_then(|row| self.stable_row_to_phys(row))
+                    .filter(|&row| row >= first_visible && row <= cursor_phys);
+                let prompt_rows = prompt_start.map(|start| {
+                    if let Some(above) = start.checked_sub(1) {
+                        self.lines[above].set_last_cell_was_wrapped(false, seqno);
+                    }
+                    self.lines.split_off(start)
+                });
+                let prompt_marks: Vec<Option<(usize, usize)>> = phys_marks
+                    .iter_mut()
+                    .map(|mark| match (*mark, prompt_start) {
+                        (Some((y, x)), Some(start)) if y >= start => {
+                            *mark = None;
+                            Some((y - start, x))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let cursor = self.rewrap_lines(
+                    physical_cols,
+                    physical_rows,
+                    cursor.x,
+                    cursor_phys,
+                    seqno,
+                    &mut phys_marks,
+                );
+                let cursor = match (prompt_start, prompt_rows) {
+                    (Some(start), Some(rows)) => {
+                        let new_start = self.lines.len();
+                        for mut line in rows {
+                            line.set_last_cell_was_wrapped(false, seqno);
+                            if line.len() > physical_cols {
+                                line.resize(physical_cols, seqno);
+                            } else {
+                                line.update_last_change_seqno(seqno);
+                            }
+                            self.lines.push_back(line);
+                        }
+                        for (mark, moved) in phys_marks.iter_mut().zip(prompt_marks) {
+                            if let Some((offset, x)) = moved {
+                                *mark = Some((new_start + offset, x.min(physical_cols - 1)));
+                            }
+                        }
+                        (
+                            cursor.0.min(physical_cols - 1),
+                            new_start + (cursor_phys - start),
+                        )
+                    }
+                    _ => cursor,
+                };
+                for (mark, phys) in marks.iter_mut().zip(phys_marks) {
+                    if let Some((y, x)) = phys {
+                        *mark = (self.phys_to_stable_row_index(y), x);
+                    }
+                }
+                cursor
             } else {
                 for line in &mut self.lines {
                     if physical_cols < self.physical_cols {
@@ -964,6 +1044,7 @@ impl Screen {
         F: FnMut(&[&Line]),
     {
         let (first, second) = self.lines.as_slices();
+        let first_len = first.len();
         let first_range = 0..first.len();
         let second_range = first.len()..first.len() + second.len();
         let first_range = phys_intersection(&first_range, &phys_range);
@@ -973,7 +1054,10 @@ impl Screen {
         for line in &first[first_range] {
             lines.push(line);
         }
-        for line in &second[second_range] {
+        // second_range is in ring order; the second slice starts at 0.
+        for line in &second[second_range.start.saturating_sub(first_len)
+            ..second_range.end.saturating_sub(first_len)]
+        {
             lines.push(line);
         }
         func(&lines)
@@ -1231,5 +1315,51 @@ mod tests {
         screen.stable_row_index_offset = 10;
 
         assert_eq!(screen.stable_range(&(8..11)), 5..8);
+    }
+
+    #[test]
+    fn phys_lines_read_both_halves_of_a_wrapped_ring() {
+        let config: Arc<dyn TerminalConfiguration> = Arc::new(TestConfig);
+        let mut screen = Screen::new(
+            TerminalSize {
+                cols: 80,
+                rows: 3,
+                pixel_width: 0,
+                pixel_height: 0,
+                dpi: 96,
+            },
+            &config,
+            true,
+            0,
+            BidiMode {
+                enabled: false,
+                hint: ParagraphDirectionHint::LeftToRight,
+            },
+        );
+
+        // Fill the ring to capacity, then evict from the front and append, as
+        // scrollback does once it is full: the newest rows wrap to the start
+        // of the buffer and as_slices() returns two halves.
+        let mut lines = VecDeque::with_capacity(8);
+        let capacity = lines.capacity();
+        for seqno in 0..capacity {
+            lines.push_back(Line::new(seqno as SequenceNo));
+        }
+        for seqno in capacity..capacity + 3 {
+            lines.pop_front();
+            lines.push_back(Line::new(seqno as SequenceNo));
+        }
+        assert!(!lines.as_slices().1.is_empty());
+        screen.lines = lines;
+
+        let len = screen.lines.len();
+        let mut seen = vec![];
+        screen.with_phys_lines(len - 5..len, |lines| {
+            seen = lines.iter().map(|line| line.current_seqno()).collect();
+        });
+        let expected: Vec<SequenceNo> = (capacity - 2..capacity + 3)
+            .map(|seqno| seqno as SequenceNo)
+            .collect();
+        assert_eq!(seen, expected);
     }
 }

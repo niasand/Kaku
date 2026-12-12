@@ -7,6 +7,7 @@ use bitflags::bitflags;
 mod c1;
 mod core_emulation;
 mod csi;
+mod image;
 // mod selection; FIXME: port to render layer
 use crate::color::ColorPalette;
 use k9::assert_equal as assert_eq;
@@ -55,10 +56,59 @@ impl TerminalConfiguration for TestTermConfig {
     fn color_palette(&self) -> ColorPalette {
         ColorPalette::default()
     }
+
+    fn enable_kitty_graphics(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Default)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl SharedWriter {
+    fn snapshot(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+fn wait_for_writer_output(writer: &SharedWriter, expected: &[u8]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let got = writer.snapshot();
+        if got == expected || std::time::Instant::now() >= deadline {
+            assert_eq!(got, expected);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+impl std::io::Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl TestTerm {
     fn new(height: usize, width: usize, scrollback: usize) -> Self {
+        Self::new_with_writer(height, width, scrollback, Box::new(Vec::new()))
+    }
+
+    fn new_with_writer(
+        height: usize,
+        width: usize,
+        scrollback: usize,
+        writer: Box<dyn std::io::Write + Send>,
+    ) -> Self {
         let _ = env_logger::Builder::new()
             .is_test(true)
             .filter_level(log::LevelFilter::Trace)
@@ -75,7 +125,7 @@ impl TestTerm {
             Arc::new(TestTermConfig { scrollback }),
             "WezTerm",
             "O_o",
-            Box::new(Vec::new()),
+            writer,
         );
         let clip: Arc<dyn Clipboard> = Arc::new(LocalClip::new());
         term.set_clipboard(&clip);
@@ -393,7 +443,8 @@ fn test_semantic() {
         OperatingSystemCommand::FinalTermSemanticPrompt(
             FinalTermSemanticPrompt::FreshLineAndStartPrompt {
                 aid: None,
-                cl: None
+                cl: None,
+                redraw: true,
             }
         )
     ));
@@ -1581,19 +1632,25 @@ fn test_cursor_visible_restored_after_alt_screen() {
 }
 
 #[test]
-fn test_cursor_hidden_before_alt_screen_stays_hidden() {
+fn cursor_shown_before_leaving_alt_screen_stays_visible() {
+    // sshs (crossterm) hides the cursor, enters the alt screen, then shows
+    // it and leaves: ?25l ?1049h .. ?25h ?1049l. xterm keeps it visible, so
+    // the ssh session it then starts has a cursor (#631).
     let mut term = TestTerm::new(5, 10, 100);
 
-    // Hide cursor on primary screen first
     term.set_mode("?25", false);
-    assert_eq!(term.cursor_pos().visibility, CursorVisibility::Hidden);
-
-    // Enter alt screen, show cursor there
     term.set_mode("?1049", true);
     term.set_mode("?25", true);
+    term.set_mode("?1049", false);
     assert_eq!(term.cursor_pos().visibility, CursorVisibility::Visible);
+}
 
-    // Exit alt screen -- cursor must restore to hidden (as it was before entering)
+#[test]
+fn cursor_hidden_on_primary_and_untouched_in_alt_screen_stays_hidden() {
+    let mut term = TestTerm::new(5, 10, 100);
+
+    term.set_mode("?25", false);
+    term.set_mode("?1049", true);
     term.set_mode("?1049", false);
     assert_eq!(term.cursor_pos().visibility, CursorVisibility::Hidden);
 }
@@ -1618,4 +1675,178 @@ fn test_alternate_scroll_mode_cleared_on_soft_reset() {
 
     term.soft_reset();
     assert!(!term.is_mouse_grabbed());
+}
+
+#[test]
+fn rectangle_checksum_requests_get_no_reply() {
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+    term.print("secret");
+    term.print("\x1b[1;1;1;5;10*y\x1b[c");
+    wait_for_writer_output(&writer, b"\x1b[?65;4;6;18;22;52c");
+}
+
+#[test]
+fn full_reset_turns_off_modify_other_keys() {
+    use crate::input::{KeyCode, KeyModifiers};
+
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+    term.print("\x1b[>4;2m");
+    term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL)
+        .unwrap();
+    wait_for_writer_output(&writer, b"\x1b[27;5;105~");
+    writer.clear();
+    term.print("\x1bc");
+    term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL)
+        .unwrap();
+    wait_for_writer_output(&writer, b"\t");
+}
+
+#[test]
+fn prompt_marks_follow_their_text_when_lines_rewrap() {
+    let size = |cols| TerminalSize {
+        rows: 6,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    let mut term = TestTerm::new(6, 10, 100);
+    term.print("$ ls\r\n\x1b]133;C\x07aaaaaaaaaaaaaaa\r\nbbbbbbbbbbbbbbb\r\n");
+    term.print("\x1b]133;P;k=i\x07~/p\r\n> ");
+    let prompt_row = |term: &TestTerm| {
+        let (row, x) = term.get_last_prompt_start().unwrap();
+        assert_eq!(x, 0);
+        let screen = term.screen();
+        let phys = screen.stable_row_to_phys(row).unwrap();
+        screen.lines_in_phys_range(phys..phys + 1)[0]
+            .as_str()
+            .into_owned()
+    };
+    assert_eq!(prompt_row(&term).trim_end(), "~/p");
+
+    term.resize(size(5));
+    assert_eq!(prompt_row(&term).trim_end(), "~/p");
+    term.resize(size(30));
+    assert_eq!(prompt_row(&term).trim_end(), "~/p");
+
+    term.print("cat x\r\n\x1b]133;C\x07cccccccccccccccccccc\r\nddd");
+    let output_row = |term: &TestTerm| {
+        let row = term.get_last_command_output_start().unwrap();
+        let screen = term.screen();
+        let phys = screen.stable_row_to_phys(row).unwrap();
+        screen.lines_in_phys_range(phys..phys + 1)[0]
+            .as_str()
+            .into_owned()
+    };
+    assert!(output_row(&term).starts_with("cccc"));
+    term.resize(size(7));
+    assert!(output_row(&term).starts_with("cccc"));
+    term.resize(size(40));
+    assert!(output_row(&term).starts_with("cccc"));
+
+    let mut sp = TestTerm::new(6, 10, 100);
+    sp.print("abc%         \r \r\x1b]133;P;k=i\x07~/p\r\n> ");
+    sp.resize(size(30));
+    assert_eq!(sp.get_last_prompt_start().map(|(_, x)| x), Some(0));
+    assert_eq!(prompt_row(&sp).trim_end(), "~/p");
+}
+
+#[test]
+fn a_two_line_prompt_redraws_once_after_a_resize() {
+    let size = |cols| TerminalSize {
+        rows: 6,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    let redraw = |term: &mut TestTerm, cols: usize| {
+        let gap = ".".repeat(cols - 7);
+        term.print(format!("\r\x1b[1A\x1b[J~/p{gap} at\r\n> "));
+    };
+    let rows = |term: &TestTerm| -> Vec<String> {
+        term.screen()
+            .visible_lines()
+            .iter()
+            .map(|line| line.as_str().trim_end().to_string())
+            .collect()
+    };
+    let mut term = TestTerm::new(6, 20, 100);
+    term.print("out\r\n\x1b]133;P;k=i\x07~/p............. at\r\n> ");
+    assert_eq!(rows(&term), ["out", "~/p............. at", ">", "", "", ""]);
+
+    term.resize(size(10));
+    redraw(&mut term, 10);
+    assert_eq!(rows(&term), ["out", "~/p... at", ">", "", "", ""]);
+    assert_eq!(term.cursor_pos().x, 2);
+
+    term.resize(size(30));
+    redraw(&mut term, 30);
+    assert_eq!(
+        rows(&term),
+        ["out", "~/p....................... at", ">", "", "", ""]
+    );
+}
+
+#[test]
+fn a_prompt_that_says_it_is_not_redrawn_still_rewraps() {
+    let size = |cols| TerminalSize {
+        rows: 6,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    let mut term = TestTerm::new(6, 20, 100);
+    term.print("\x1b]133;A;redraw=0\x07~/p............. at\r\n> ");
+    term.resize(size(10));
+    term.resize(size(20));
+    assert_visible_contents(
+        &term,
+        file!(),
+        line!(),
+        &["~/p............. at", "> ", "", "", "", ""],
+    );
+}
+
+#[test]
+fn visible_seqno_ignores_metadata_only_output() {
+    let mut term = TestTerm::new(3, 10, 0);
+    term.print("hello");
+
+    let metadata_only = [
+        "\x1b]0;both\x07",
+        "\x1b]1;icon\x07",
+        "\x1b]2;1 working\x07",
+        "\x1b]1337;SetUserVar=foo=YmFy\x07",
+        "\x1b]7;file://host/tmp\x07",
+        "\x1b]9;4;1;50\x07",
+        "\x1b]2;a\x07\x1b]2;b\x07",
+    ];
+    for seq in metadata_only {
+        let before = term.visible_seqno();
+        term.print(seq);
+        assert!(term.current_seqno() > before);
+        assert_eq!(term.visible_seqno(), before);
+    }
+
+    let visible = [
+        "x",
+        "\x1b[1;1H",
+        "\x1b[?25l",
+        "\x1b]4;1;rgb:ff/00/00\x07",
+        "\x1b]11;rgb:00/00/00\x07",
+        "\x1b]8;;https://example.com\x07",
+        "\x07",
+        "\x1b]2;title\x07y",
+        "y\x1b]2;title\x07",
+    ];
+    for seq in visible {
+        let before = term.visible_seqno();
+        term.print(seq);
+        assert!(term.visible_seqno() > before);
+        assert_eq!(term.visible_seqno(), term.current_seqno());
+    }
 }

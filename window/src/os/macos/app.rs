@@ -596,11 +596,39 @@ done
     }
 }
 
+const K_AE_QUIT_REASON: u32 = 0x7768_793f;
+
+fn is_system_session_end_reason(code: u32) -> bool {
+    matches!(
+        &code.to_be_bytes(),
+        b"logo" | b"rlgo" | b"rest" | b"shut" | b"rrst" | b"rsdn"
+    )
+}
+
+fn quit_is_system_session_end() -> bool {
+    unsafe {
+        let manager: id = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+        let event: id = msg_send![manager, currentAppleEvent];
+        if event == nil {
+            return false;
+        }
+        let reason: id = msg_send![event, attributeDescriptorForKeyword: K_AE_QUIT_REASON];
+        if reason == nil {
+            return false;
+        }
+        let code: u32 = msg_send![reason, enumCodeValue];
+        is_system_session_end_reason(code)
+    }
+}
+
 extern "C" fn application_should_terminate(
     _self: &mut Object,
     _sel: Sel,
     _app: *mut Object,
 ) -> u64 {
+    if quit_is_system_session_end() {
+        return terminate_now(QuitOrigin::AppKitShouldTerminate, Some("system-session-end"));
+    }
     unsafe {
         let alert: id = msg_send![class!(NSAlert), alloc];
         let alert: id = msg_send![alert, init];

@@ -90,6 +90,28 @@ fn log_pty_write_error_throttled(
     }
 }
 
+/// Whether performing `action` can change what the terminal draws.
+/// Only sequences that reach the GUI through an alert are excluded:
+/// titles, user vars, the working directory and progress all trigger
+/// `update_title`, which repaints whatever shows them (#585). Everything
+/// else, including cursor movement and palette changes, counts as visible.
+pub(crate) fn action_changes_display(action: &Action) -> bool {
+    match action {
+        Action::OperatingSystemCommand(osc) => !matches!(
+            **osc,
+            OperatingSystemCommand::SetIconName(_)
+                | OperatingSystemCommand::SetIconNameSun(_)
+                | OperatingSystemCommand::SetWindowTitle(_)
+                | OperatingSystemCommand::SetWindowTitleSun(_)
+                | OperatingSystemCommand::SetIconNameAndWindowTitle(_)
+                | OperatingSystemCommand::CurrentWorkingDirectory(_)
+                | OperatingSystemCommand::ConEmuProgress(_)
+                | OperatingSystemCommand::ITermProprietary(ITermProprietary::SetUserVar { .. })
+        ),
+        _ => true,
+    }
+}
+
 impl<'a> Deref for Performer<'a> {
     type Target = TerminalState;
 
@@ -330,6 +352,9 @@ impl<'a> Performer<'a> {
 
     pub fn perform(&mut self, action: Action) {
         debug!("perform {:?}", action);
+        if action_changes_display(&action) {
+            self.visible_seqno = self.seqno;
+        }
         if self.suppress_initial_title_change {
             if let Action::OperatingSystemCommand(osc) = &action {
                 if let OperatingSystemCommand::SetIconNameAndWindowTitle(_) = **osc {
@@ -785,6 +810,7 @@ impl<'a> Performer<'a> {
                 self.alternate_scroll = false;
                 self.mouse_encoding = MouseEncoding::X10;
                 self.keyboard_encoding = KeyboardEncoding::Xterm;
+                self.modify_other_keys = None;
                 self.sixel_scrolls_right = false;
                 self.any_event_mouse = false;
                 self.button_event_mouse = false;
@@ -798,6 +824,9 @@ impl<'a> Performer<'a> {
                 self.palette.take();
                 self.top_and_bottom_margins = 0..self.screen().physical_rows as VisibleRowIndex;
                 self.left_and_right_margins = 0..self.screen().physical_cols;
+                self.left_and_right_margin_mode = false;
+                self.bidi_enabled.take();
+                self.bidi_hint.take();
                 self.unicode_version = self.config.unicode_version();
                 self.unicode_version_stack.clear();
                 self.suppress_initial_title_change = false;
@@ -971,19 +1000,25 @@ impl<'a> Performer<'a> {
                 self.fresh_line();
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
-                FinalTermSemanticPrompt::FreshLineAndStartPrompt { .. },
+                FinalTermSemanticPrompt::FreshLineAndStartPrompt { redraw, .. },
             ) => {
+                self.shell_redraws_prompt = redraw;
                 self.fresh_line();
                 self.pen.set_semantic_type(SemanticType::Prompt);
+                self.mark_prompt_start();
                 // Reset per-command state so stale exit code + output can't mismatch
                 // between the end of the previous command and the start of the next.
                 self.last_command_status = None;
                 self.last_command_output_start = None;
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
-                FinalTermSemanticPrompt::StartPrompt(_),
+                FinalTermSemanticPrompt::StartPrompt(_, redraw),
             ) => {
+                if let Some(redraw) = redraw {
+                    self.shell_redraws_prompt = redraw;
+                }
                 self.pen.set_semantic_type(SemanticType::Prompt);
+                self.mark_prompt_start();
                 self.last_command_status = None;
                 self.last_command_output_start = None;
             }
@@ -992,6 +1027,7 @@ impl<'a> Performer<'a> {
             ) => {
                 self.fresh_line();
                 self.pen.set_semantic_type(SemanticType::Prompt);
+                self.mark_prompt_start();
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
                 FinalTermSemanticPrompt::MarkEndOfPromptAndStartOfInputUntilNextMarker,
@@ -1220,6 +1256,22 @@ impl<'a> Performer<'a> {
                         handler.alert(Alert::Progress(prog));
                     }
                 }
+            }
+        }
+    }
+
+    fn mark_prompt_start(&mut self) {
+        let row = self.screen().visible_row_to_stable_row(self.cursor.y);
+        self.last_prompt_start = Some((row, self.cursor.x));
+        if self.cursor.x == 0 {
+            let seqno = self.seqno;
+            let y = self.cursor.y;
+            let screen = self.screen_mut();
+            let phys = screen.phys_row(y);
+            if phys > 0 {
+                screen
+                    .line_mut(phys - 1)
+                    .set_last_cell_was_wrapped(false, seqno);
             }
         }
     }
