@@ -1677,10 +1677,12 @@ fn full_reset_turns_off_modify_other_keys() {
     let writer = SharedWriter::default();
     let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
     term.print("\x1b[>4;2m");
-    term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL).unwrap();
+    term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL)
+        .unwrap();
     assert_eq!(writer.take(), b"\x1b[27;5;105~");
     term.print("\x1bc");
-    term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL).unwrap();
+    term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL)
+        .unwrap();
     assert_eq!(writer.take(), b"\t");
 }
 
