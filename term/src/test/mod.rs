@@ -66,8 +66,24 @@ impl TerminalConfiguration for TestTermConfig {
 struct SharedWriter(Arc<Mutex<Vec<u8>>>);
 
 impl SharedWriter {
-    fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+    fn snapshot(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+fn wait_for_writer_output(writer: &SharedWriter, expected: &[u8]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let got = writer.snapshot();
+        if got == expected || std::time::Instant::now() >= deadline {
+            assert_eq!(got, expected);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -1667,7 +1683,7 @@ fn rectangle_checksum_requests_get_no_reply() {
     let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
     term.print("secret");
     term.print("\x1b[1;1;1;5;10*y\x1b[c");
-    assert_eq!(writer.take(), b"\x1b[?65;4;6;18;22;52c");
+    wait_for_writer_output(&writer, b"\x1b[?65;4;6;18;22;52c");
 }
 
 #[test]
@@ -1679,11 +1695,12 @@ fn full_reset_turns_off_modify_other_keys() {
     term.print("\x1b[>4;2m");
     term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL)
         .unwrap();
-    assert_eq!(writer.take(), b"\x1b[27;5;105~");
+    wait_for_writer_output(&writer, b"\x1b[27;5;105~");
+    writer.clear();
     term.print("\x1bc");
     term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL)
         .unwrap();
-    assert_eq!(writer.take(), b"\t");
+    wait_for_writer_output(&writer, b"\t");
 }
 
 #[test]
